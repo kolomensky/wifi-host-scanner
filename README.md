@@ -1,7 +1,8 @@
 # wifi-host-scanner
 
-A zero-dependency CLI scanner for active hosts on your local Wi-Fi network (macOS).
-Auto-detects the interface and subnet, scans it, and prints a clean table with
+A zero-dependency CLI scanner for active hosts on your local network
+(**macOS & Linux**). Auto-detects the interface and subnet, scans it, and prints
+a clean table with
 **IP · MAC · Vendor · Type · OS · Hostname · RTT · Note** — no install, no cloud,
 no telemetry. Just `python3`.
 
@@ -30,10 +31,11 @@ IP            MAC                Vendor                Type           OS        
 
 ## Requirements
 
-- macOS (uses `route`, `ipconfig`, `ifconfig`, `arp`, `ping`).
-- Python 3 (ships with macOS).
+- **macOS** (uses `route`, `ipconfig`, `ifconfig`, `arp`, `ping`) or
+  **Linux** (uses `iproute2`: `ip`, plus `ping`) — `ip` ships with Ubuntu.
+- Python 3 (ships with macOS; `apt install python3` on minimal systems).
 - Optional: [`nmap`](https://nmap.org) for ARP scan and precise OS detection —
-  `brew install nmap`.
+  `brew install nmap` (macOS) / `sudo apt install nmap` (Ubuntu).
 
 ## Install
 
@@ -43,7 +45,8 @@ cd wifi-host-scanner
 chmod +x wifi-scan.py
 
 # optional: make it available everywhere
-ln -s "$PWD/wifi-scan.py" /opt/homebrew/bin/wifi-scan
+ln -s "$PWD/wifi-scan.py" /opt/homebrew/bin/wifi-scan   # macOS
+ln -s "$PWD/wifi-scan.py" /usr/local/bin/wifi-scan      # Linux
 ```
 
 ## Usage
@@ -70,11 +73,13 @@ sudo ./wifi-scan.py            # nmap ARP scan + precise OS detection
 
 ## How it works
 
-1. Resolve the active interface and its IPv4/netmask, compute the subnet CIDR.
+1. Resolve the active interface and its IPv4/netmask, compute the subnet CIDR
+   (`route`/`ipconfig`/`ifconfig` on macOS, `ip` from iproute2 on Linux).
 2. Discover live hosts: `nmap -sn` (ARP) as root, otherwise a parallel ping-sweep
    that also captures RTT and TTL.
-3. Enrich each host in parallel: MAC from the ARP cache, vendor by OUI, reverse DNS,
-   device type from marker ports, OS class from TTL.
+3. Enrich each host in parallel: MAC from the ARP/neighbour cache (`arp -a` on
+   macOS, `ip neigh` on Linux), vendor by OUI, reverse DNS, device type from
+   marker ports, OS class from TTL.
 4. As root: refine OS with `nmap -O --osscan-limit` over the live hosts.
 5. Print a sorted, aligned table.
 
@@ -84,7 +89,7 @@ sudo ./wifi-scan.py            # nmap ARP scan + precise OS detection
   their `Type`/`OS` may show `—`. Running with `sudo` (ARP scan) finds more of them.
 - Detailed model names (e.g. "iPhone 14 Pro") require a cloud fingerprint database
   and are intentionally out of scope — this tool stays local and dependency-free.
-- macOS only. Linux/Windows support is not implemented.
+- Tested on macOS and Ubuntu. Windows is not supported.
 
 ## License
 

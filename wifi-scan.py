@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# wifi-scan.py — scanner for active hosts on the local Wi-Fi network (macOS)
+# wifi-scan.py — scanner for active hosts on the local network (macOS & Linux)
 #
 # Usage:
 #   ./wifi-scan.py                 # auto-detect interface and subnet, then scan
@@ -31,6 +31,8 @@ import xml.etree.ElementTree as ET
 for _p in ("/sbin", "/usr/sbin", "/bin", "/usr/bin"):
     if _p not in os.environ.get("PATH", "").split(os.pathsep):
         os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + _p
+
+IS_MAC = sys.platform == "darwin"   # else assume Linux (iproute2)
 
 
 # ----------------------------------------------------------------------------- #
@@ -98,52 +100,52 @@ def run(cmd, timeout=120):
         return ""
 
 
-def default_interface():
-    """Active interface from the default route (route get default)."""
-    out = run(["route", "-n", "get", "default"])
-    m = re.search(r"interface:\s*(\S+)", out)
-    return m.group(1) if m else None
+def _target_macos(iface):
+    """(iface, ip, prefix, gateway) on macOS via route/ipconfig/ifconfig."""
+    route = run(["route", "-n", "get", "default"])
+    if not iface:
+        m = re.search(r"interface:\s*(\S+)", route)
+        iface = m.group(1) if m else None
+    g = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", route)
+    gateway = g.group(1) if g else None
+    if not iface:
+        return None, None, None, gateway
+    ip = run(["ipconfig", "getifaddr", iface]).strip() or None
+    prefix = None
+    mm = re.search(r"netmask\s+0x([0-9a-fA-F]{8})", run(["ifconfig", iface]))
+    if mm:  # ifconfig reports the mask in hex: 0xffffff00
+        prefix = bin(int(mm.group(1), 16)).count("1")
+    return iface, ip, prefix, gateway
 
 
-def default_gateway():
-    """Default gateway IPv4 from the default route."""
-    out = run(["route", "-n", "get", "default"])
-    m = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", out)
-    return m.group(1) if m else None
-
-
-def interface_ipv4(iface):
-    """IPv4 address of the interface."""
-    ip = run(["ipconfig", "getifaddr", iface]).strip()
-    return ip or None
-
-
-def interface_prefix(iface):
-    """Subnet prefix length from netmask (ifconfig reports hex: 0xffffff00)."""
-    out = run(["ifconfig", iface])
-    m = re.search(r"netmask\s+0x([0-9a-fA-F]{8})", out)
-    if not m:
-        return None
-    mask_int = int(m.group(1), 16)
-    return bin(mask_int).count("1")
+def _target_linux(iface):
+    """(iface, ip, prefix, gateway) on Linux via iproute2 (ip)."""
+    route = run(["ip", "-o", "-4", "route", "show", "default"])
+    g = re.search(r"default via (\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)", route)
+    gateway = g.group(1) if g else None
+    if not iface:
+        iface = g.group(2) if g else None
+    if not iface:
+        return None, None, None, gateway
+    addr = run(["ip", "-o", "-4", "addr", "show", "dev", iface])
+    a = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", addr)  # CIDR directly
+    ip = a.group(1) if a else None
+    prefix = int(a.group(2)) if a else None
+    return iface, ip, prefix, gateway
 
 
 def resolve_target():
-    """Return (iface, ip, cidr) or exit with an error."""
-    iface = args.interface or default_interface()
+    """Return (iface, ip, network, gateway) or exit with an error."""
+    detect = _target_macos if IS_MAC else _target_linux
+    iface, ip, prefix, gateway = detect(args.interface)
     if not iface:
         sys.exit("Error: no active network interface found. Connect to a network.")
-
-    ip = interface_ipv4(iface)
     if not ip:
         sys.exit(f"Error: interface {iface} has no IPv4 address. Not connected?")
-
-    prefix = interface_prefix(iface)
     if not prefix:
-        sys.exit(f"Error: could not determine the subnet mask for {iface}.")
-
+        sys.exit(f"Error: could not determine the subnet for {iface}.")
     network = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
-    return iface, ip, network
+    return iface, ip, network, gateway
 
 
 # ----------------------------------------------------------------------------- #
@@ -203,9 +205,12 @@ def nmap_os(ips):
 
 def ping_host(ip, timeout):
     """Ping once; return (rtt_ms, ttl) on reply, else None (down)."""
-    ms = max(100, int(timeout * 1000))  # macOS ping -W is in milliseconds
+    if IS_MAC:                                   # macOS: -W in milliseconds
+        wait = str(max(100, int(timeout * 1000)))
+    else:                                        # Linux: -W in whole seconds
+        wait = str(max(1, int(round(timeout))))
     r = subprocess.run(
-        ["ping", "-c", "1", "-W", str(ms), str(ip)],
+        ["ping", "-c", "1", "-W", wait, str(ip)],
         capture_output=True, text=True,
     )
     if r.returncode != 0:
@@ -247,20 +252,26 @@ def scan_ping(network, timeout, spinner):
 # Enrichment: MAC from ARP cache, vendor by OUI, hostname by reverse DNS
 # ----------------------------------------------------------------------------- #
 def arp_table():
-    """{ip: mac} from the system ARP cache (populated after the scan)."""
-    out = run(["arp", "-a"])
+    """{ip: mac} from the system ARP/neighbour cache (filled after the scan)."""
     table = {}
-    for line in out.splitlines():
-        m = re.search(
-            r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]+)", line
-        )
-        if m and m.group(2) != "(incomplete)":
-            mac = ":".join(
-                p.zfill(2) for p in m.group(2).split(":")
-            ).lower()
-            if mac == "ff:ff:ff:ff:ff:ff":  # broadcast — not a real host
+    if IS_MAC:
+        # macOS: "host (1.2.3.4) at aa:bb:cc:dd:ee:ff on en0 ..."
+        for line in run(["arp", "-a"]).splitlines():
+            m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F:]+)", line)
+            if not m or m.group(2) == "(incomplete)":
                 continue
-            table[m.group(1)] = mac
+            mac = ":".join(p.zfill(2) for p in m.group(2).split(":")).lower()
+            if mac != "ff:ff:ff:ff:ff:ff":  # skip broadcast
+                table[m.group(1)] = mac
+    else:
+        # Linux: "192.168.1.1 dev wlan0 lladdr aa:bb:cc:dd:ee:ff REACHABLE"
+        for line in run(["ip", "neigh", "show"]).splitlines():
+            m = re.search(r"^(\d+\.\d+\.\d+\.\d+)\s+.*lladdr\s+([0-9a-fA-F:]+)", line)
+            if not m:
+                continue
+            mac = m.group(2).lower()
+            if mac != "ff:ff:ff:ff:ff:ff":
+                table[m.group(1)] = mac
     return table
 
 
@@ -424,8 +435,7 @@ def enrich(hosts, own_ip, gateway, network, timeout, resolve, do_ports):
 
 
 def main():
-    iface, ip, network = resolve_target()
-    gateway = default_gateway()
+    iface, ip, network, gateway = resolve_target()
     is_root = os.geteuid() == 0
     # nmap is only useful as root (ARP scan). Without privileges it only sees
     # hosts that reply to ICMP — usually just yourself; ping-sweep is safer then.
@@ -469,7 +479,7 @@ def main():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Scanner for active hosts on the local Wi-Fi network (macOS)."
+        description="Scanner for active hosts on the local network (macOS & Linux)."
     )
     parser.add_argument("--interface", help="network interface (auto by default)")
     parser.add_argument("--timeout", type=float, default=1.0,
